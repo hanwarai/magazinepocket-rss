@@ -1,11 +1,13 @@
-name: github pages publish
+name: publish from monorepo
 
+# 生成コードと依存は hanwarai/rss にある。本リポジトリは配信先の Pages だけを持つ。
 on:
   push:
     branches:
       - main
   schedule:
     - cron: "0 */12 * * *"
+  workflow_dispatch:
 
 permissions:
   contents: read
@@ -16,11 +18,13 @@ jobs:
     concurrency:
       group: ${{ github.workflow }}-${{ github.ref }}
     steps:
-      - uses: actions/checkout@v7
+      # 自リポジトリは checkout しない。feed.csv もテンプレートも hanwarai/rss 側にある
+      - name: Checkout the generator monorepo
+        uses: actions/checkout@v7
+        with:
+          repository: hanwarai/rss
+          ref: main
 
-      # uv 本体のバージョンは pyproject.toml の [dependency-groups] ci にピンしてあり、
-      # Dependabot (uv エコシステム) がそれを bump する。解決ロジックは ci.yaml と gh-pages.yaml で
-      # 共有するためスクリプトに切り出してある (仕様は tests/test_resolve_uv_version.py が固定)。
       - name: Resolve uv version
         id: uv-version
         run: .github/scripts/resolve-uv-version.sh >> "$GITHUB_OUTPUT"
@@ -29,6 +33,7 @@ jobs:
         uses: astral-sh/setup-uv@v10.4.0
         with:
           version: ${{ steps.uv-version.outputs.version }}
+          enable-cache: true
 
       - name: Setup Python
         uses: actions/setup-python@v7
@@ -38,19 +43,34 @@ jobs:
       - name: Install the project
         run: uv sync --locked --all-extras
 
-      - name: Type check
-        run: uv run mypy
+      - name: Seed feeds/ from the currently published site
+        env:
+          PAGES_BASE_URL: https://hanwarai.github.io/magazinepocket-rss
+        run: |
+          set -euo pipefail
+          mkdir -p sites/magazinepocket/feeds
+          while IFS=, read -r id _ || [ -n "$id" ]; do
+            id=$(printf '%s' "$id" | tr -d '[:space:]')
+            # 公開中のファイルをグロブで拾わず feed.csv の ID に限る。グロブだと
+            # feed.csv から消した作品が復活する。ここは書き込み先を決める箇所なので
+            # 生成側の fullmatch とは独立に ID を検証する。
+            # ID は 01153 のように先頭 0 付きの文字列なので数値として扱わない
+            [ -n "$id" ] || continue
+            case "$id" in
+              *[!0-9]*) continue ;;
+            esac
+            curl -sfL --max-time 30 -o "sites/magazinepocket/feeds/${id}.xml" \
+              "$PAGES_BASE_URL/${id}.xml" || true
+          done < sites/magazinepocket/feed.csv
+          ls -l sites/magazinepocket/feeds/
 
-      - name: Run tests
-        run: uv run pytest
-
-      - name: Run main.py
-        run: uv run main.py
+      - name: Generate feeds
+        run: uv run python -m sites.magazinepocket
 
       - name: Upload Pages artifact
         uses: actions/upload-pages-artifact@v5
         with:
-          path: feeds
+          path: sites/magazinepocket/feeds
 
   publish:
     needs: build
@@ -79,7 +99,7 @@ jobs:
           GH_REPO: ${{ github.repository }}
           RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
           RUN_ID: ${{ github.run_id }}
-          ISSUE_TITLE: "gh-pages scheduled run is failing"
+          ISSUE_TITLE: "publish from monorepo is failing"
           ISSUE_LABEL: ci-failure
         run: |
           set -euo pipefail
