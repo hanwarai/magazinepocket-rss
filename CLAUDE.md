@@ -1,72 +1,36 @@
 # CLAUDE.md
 
-This file provides guidance to Claude Code (claude.ai/code) when working with code in this repository.
+週刊少年マガジンポケット（pocket.shonenmagazine.com）の無料エピソードを Atom フィードとして配信する GitHub Pages。
 
-## Overview
+**このリポジトリは配信先の Pages だけを持つ。** フィードを生成するコード・`feed.csv`・テンプレート・テスト・依存はすべて [hanwarai/rss](https://github.com/hanwarai/rss) の `sites/magazinepocket/` にある。購読 URL を変えずに生成側を 1 リポジトリへ集約するための構成。
 
-週刊少年マガジンポケット（pocket.shonenmagazine.com）の無料エピソードを取得し、Atom RSSフィードとして配信するジェネレーター。GitHub Actionsで12時間ごとに自動実行され、GitHub Pagesとして公開される。
+出力 URL: `https://hanwarai.github.io/magazinepocket-rss/{id}.xml`（`id` は `01153` のように先頭 0 付きの数字列。数値として扱わない）
 
-## Commands
+## ワークフロー
 
-```bash
-# 依存パッケージインストール
-uv sync --all-extras
+**`publish-from-monorepo.yaml`** — 配信。main への push、12 時間ごとの schedule、`workflow_dispatch` で起動する。
 
-# フィード生成（main.pyを実行）
-uv run main.py
+`hanwarai/rss` を checkout（自リポジトリは checkout しない）→ 公開中の `feeds/*.xml` を curl で seed → `uv run python -m sites.magazinepocket` → `sites/magazinepocket/feeds/` を Pages にデプロイ。
 
-# SSL検証を無効にして実行（開発・デバッグ用）
-SSL_VERIFY=false uv run main.py
+- `hanwarai/rss` は public なので既定の `GITHUB_TOKEN` で checkout できる。**PAT は不要**
+- 読む `feed.csv` も `resolve-uv-version.sh` も rss 側。checkout でワークスペースが rss の内容に置き換わるため
+- seed は `feed.csv` の ID に限る。グロブで拾うと `feed.csv` から消した作品が復活する
+- seed が要る理由: checkout 直後の `feeds/` は空で、取得に失敗した作品は XML を書けずデプロイから落ちて 404 になる
+- 取得が全滅して index が空になる場合、`rsskit.render_index()` が `ValueError` で止める。build が落ちれば前回のデプロイが残る
+- scheduled run の失敗は `notify-failure` が `ci-failure` ラベルの Issue に起票する
 
-# テスト実行（requests-mock で I/O モック）
-uv run pytest
+**`ci.yaml`** — PR ゲート。actionlint と、二重波括弧が一重に潰れた式を弾く guard だけを回す。**ジョブ名 `test` を変えると branch protection の必須チェックが報告されず、PR が永久に pending になる**。
 
-# 型検査（CI ゲート）
-uv run mypy main.py
-```
+**`dependabot-auto-merge.yaml`** — non-major の Dependabot PR に auto-merge を有効化する。`certifi` / `tzdata` は日付バージョニングで年をまたぐ更新が major に分類されるため例外。`pull_request_target` で動くので PR のコードは checkout も実行もしない。
 
-## Architecture
+## 配信の点検
 
-```
-feed.csv → main.py → feeds/*.xml + feeds/index.html → GitHub Pages
-```
+index のリンク数だけでは壊れていることが分からない。各 `{id}.xml` の `<entry>` 数まで見る。`01291`（はじめの一歩）は無料話が 0 件なので 0 が正常で、ほか 6 本が 1 件以上なら正常。
 
-**処理フロー（main.py）:**
-1. `feed.csv` からマンガIDを読み込む
-2. `https://pocket.shonenmagazine.com/title/{id}` をスクレイピングしてタイトル・説明を取得（BeautifulSoup4）
-3. SHA256/SHA512ベースの認証ハッシュを生成（`mc`, `vh`, `Od`, `wh`, `Ae` 関数）
-4. `https://api.pocket.shonenmagazine.com/episode/list` にPOSTリクエストを送りエピソード一覧を取得
-5. `point == 0` の無料エピソードのみをAtom RSSフィードとして `feeds/{id}.xml` に出力（feedgenerator）
-6. Jinja2テンプレート（`templates/index.html`）で `feeds/index.html` を生成
+## Gotchas
 
-**主要ファイル:**
-- `main.py` — 全処理ロジック（スクレイピング・ハッシュ生成・API呼び出し・フィード生成）
-- `feed.csv` — トラッキング対象マンガIDのリスト（1列）
-- `templates/index.html` — Jinja2テンプレート（Bootstrap 5使用）
-- `feeds/` — 生成ファイル出力先（gitignore済み、`.gitkeep`のみ管理）
-
-## CI/CD
-
-GitHub Actions（`.github/workflows/gh-pages.yaml`）:
-- トリガー: mainブランチへのpush、12時間ごとのスケジュール実行
-- 処理: `uv sync --locked --all-extras` → `uv run mypy main.py` → `uv run pytest` → `uv run main.py` → `feeds/` を GitHub Pages にデプロイ
-- scheduled run が失敗した場合、`notify-failure` ジョブが `ci-failure` ラベルの Issue を自動起票（既存 open Issue があればコメント追記）
-
-GitHub Actions（`.github/workflows/ci.yaml`）:
-- トリガー: pull_request
-- 処理: `uv sync --locked --all-extras` → `uv run mypy main.py` → `uv run pytest`
-- PR 用の軽量ゲート。`main.py` のスクレイピングと Pages デプロイは行わない
-
-共通部品:
-- `.github/scripts/resolve-uv-version.sh` — `pyproject.toml` の uv ピンを読み `version=X.Y.Z` を出力する。両ワークフローが使う。仕様は `tests/test_resolve_uv_version.py` が固定しており、ローカルでも実行できるよう `grep -P`（GNU 限定）ではなく POSIX `sed` で書いてある
-- `uv sync` は両方とも `--locked`。`pyproject.toml` を編集して `uv lock` を忘れた場合に CI が落ちる
-- **setup-uv / setup-python などの `uses:` 行を composite action（`.github/actions/*/action.yml`）へ切り出してはいけない**。Dependabot の github-actions エコシステムは `.github/workflows/` とリポジトリルートの `action.yml` しか走査せず、そこへ移すとバージョン追跡から外れる（dependabot-core#9788 は "not planned" で close）。`uses:` 行の重複は Dependabot が自動で同期するため許容する
-
-## Notes
-
-- パッケージマネージャーは `uv` を使用（`pip` は使わない）
-- Python 3.13 が必要（`.python-version` で指定）
-- APIへのリクエストにはカスタムヘッダー（`x-manga-hash`, `x-manga-is-crawler`）が必要
-- `feeds/*.xml` と `feeds/index.html` は生成物のためgitignoreされている
-- **`mc` / `vh` / `Od` / `wh` / `Ae` の API 検証ハッシュ関数は API サーバーが期待する値を生成するため、`tests/test_hash.py` のゴールデン値を破るリファクタは禁止**。実装を変える場合はゴールデン値が完全一致することを必ず確認する
-- `read_feed_ids` は数字のみの ID を許可し、重複は自動除去（パストラバーサル防止）
+- **`hanwarai/rss` への push ではこのワークフローは起動しない**。GitHub は他リポジトリの push をイベントにしないため、生成コードの修正が配信に出るのは最大 12 時間後の schedule 実行か手動 dispatch
+- **`GITHUB_TOKEN` 名義でマージされたコミットも起動しない**。`github-actions[bot]` が起こしたイベントは新しい run を作らないという GitHub の仕様。人間のトークンでマージした場合は通常どおり起動する
+- **`uses:` の行は各ワークフローファイルに重複させたまま**にする。dependabot の github-actions エコシステムは `.github/workflows/` とルートの `action.yml` しか走査しないため、composite action へ切り出すとバージョン追跡から外れる（dependabot-core#9788）
+- `publish-from-monorepo.yaml` を変更する PR は、その変更が動くかを PR 上で検証できない。マージ後に `workflow_dispatch` で 1 回回して確認する
+- `dependabot-auto-merge.yaml` は 2026-11-28 以降 `startup_failure` で起動していない。原因未特定
